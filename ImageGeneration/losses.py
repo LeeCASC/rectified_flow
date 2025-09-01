@@ -20,7 +20,7 @@ import torch
 import torch.optim as optim
 import numpy as np
 from models import utils as mutils
-from sde_lib import RectifiedFlow
+from sde_lib import RectifiedFlow, VPSDE, subVPSDE, VESDE
 
 
 def get_optimizer(config, params):
@@ -134,6 +134,33 @@ def get_rectified_flow_loss_fn(sde, train, reduce_mean=True, eps=1e-3):
 
 
 
+def get_ddpm_discrete_loss_fn(sde, train, reduce_mean=True, eps=1e-3):
+  """Discrete-time DDPM-style loss using SDE marginals.
+
+  Predicts the injected Gaussian noise at random time t.
+  Works for VP/subVP/VE with their marginal_prob.
+  """
+
+  reduce_op = torch.mean if reduce_mean else lambda *args, **kwargs: 0.5 * torch.sum(*args, **kwargs)
+
+  def loss_fn(model, batch):
+    # Random t in (eps, 1]
+    t = torch.rand(batch.shape[0], device=batch.device) * (1. - eps) + eps
+    # x_t via marginals
+    mean, std = sde.marginal_prob(batch, t)
+    noise = torch.randn_like(batch)
+    x_t = mean + std * noise
+
+    # Model predicts noise; labels convention uses t*999
+    model_fn = mutils.get_model_fn(model, train=train)
+    pred = model_fn(x_t, t*999)
+    losses = torch.square(pred - noise)
+    losses = reduce_op(losses.reshape(losses.shape[0], -1), dim=-1)
+    return torch.mean(losses)
+
+  return loss_fn
+
+
 def get_step_fn(sde, train, optimize_fn=None, reduce_mean=False, continuous=True, likelihood_weighting=False):
   """Create a one-step training/evaluation function.
 
@@ -155,8 +182,10 @@ def get_step_fn(sde, train, optimize_fn=None, reduce_mean=False, continuous=True
     assert not likelihood_weighting, "Likelihood weighting is not supported for original SMLD/DDPM training."
     if isinstance(sde, RectifiedFlow):
       loss_fn = get_rectified_flow_loss_fn(sde, train, reduce_mean=reduce_mean)
+    elif isinstance(sde, (VPSDE, subVPSDE, VESDE)):
+      loss_fn = get_ddpm_discrete_loss_fn(sde, train, reduce_mean=reduce_mean)
     else:
-      raise ValueError(f"Discrete training for {sde.__class__.__name__} is not recommended.")
+      raise ValueError(f"Discrete training for {sde.__class__.__name__} is not supported.")
 
   def step_fn(state, batch):
     """Running one step of training or evaluation.

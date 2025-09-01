@@ -103,3 +103,95 @@ class RectifiedFlow():
       else:
           raise NotImplementedError("INITIALIZATION TYPE NOT IMPLEMENTED") 
       
+
+class VPSDE:
+    """Variance Preserving SDE (DDPM). Linear beta schedule by default."""
+    def __init__(self, beta_min=0.1, beta_max=20.0, N=2000):
+        self.beta_min = float(beta_min)
+        self.beta_max = float(beta_max)
+        self.N = int(N)
+
+    @property
+    def T(self):
+        return 1.0
+
+    def beta(self, t):
+        return self.beta_min + t * (self.beta_max - self.beta_min)
+
+    def _int_beta(self, t):
+        # integral_0^t beta(s) ds for linear schedule
+        return self.beta_min * t + 0.5 * (self.beta_max - self.beta_min) * t * t
+
+    def sde(self, x, t):
+        beta_t = self.beta(t).view(-1, 1, 1, 1)
+        drift = -0.5 * beta_t * x
+        diffusion = (beta_t).sqrt()
+        return drift, diffusion
+
+    def marginal_prob(self, x0, t):
+        int_beta = self._int_beta(t).view(-1, 1, 1, 1)
+        mean_coeff = torch.exp(-0.5 * int_beta)
+        std = torch.sqrt(1. - torch.exp(-int_beta))
+        mean = mean_coeff * x0
+        return mean, std
+
+    def discretize(self, x, t):
+        # Euler-Maruyama parameters
+        dt = 1.0 / self.N
+        beta_t = self.beta(t).view(-1, 1, 1, 1)
+        drift = -0.5 * beta_t * x
+        diffusion = (beta_t * dt).sqrt()
+        return drift * dt, diffusion
+
+    def prior_sampling(self, shape):
+        return torch.randn(*shape, device='cpu')
+
+    def prior_logp(self, z):
+        dim = z.view(z.shape[0], -1).shape[1]
+        return -0.5 * (z.view(z.shape[0], -1) ** 2).sum(dim=1) - 0.5 * dim * np.log(2 * np.pi)
+
+
+class subVPSDE(VPSDE):
+    """Sub-Variance Preserving SDE (for improved likelihoods)."""
+    # For training/sampling hooks parity, inherit VPSDE behavior as a baseline
+    pass
+
+
+class VESDE:
+    """Variance Exploding SDE."""
+    def __init__(self, sigma_min=0.01, sigma_max=378.0, N=2000):
+        self.sigma_min = float(sigma_min)
+        self.sigma_max = float(sigma_max)
+        self.N = int(N)
+
+    @property
+    def T(self):
+        return 1.0
+
+    def sigma(self, t):
+        return self.sigma_min * (self.sigma_max / self.sigma_min) ** t
+
+    def sde(self, x, t):
+        sigma_t = self.sigma(t).view(-1, 1, 1, 1)
+        drift = torch.zeros_like(x)
+        diffusion = sigma_t * (2 * np.log(self.sigma_max / self.sigma_min)) ** 0.5
+        return drift, diffusion
+
+    def marginal_prob(self, x0, t):
+        std = self.sigma(t).view(-1, 1, 1, 1)
+        mean = x0
+        return mean, std
+
+    def discretize(self, x, t):
+        dt = 1.0 / self.N
+        sigma_t = self.sigma(t).view(-1, 1, 1, 1)
+        drift = torch.zeros_like(x)
+        diffusion = ( (self.sigma_max / self.sigma_min) ** dt - 1.0 ) ** 0.5 * sigma_t
+        return drift * dt, diffusion
+
+    def prior_sampling(self, shape):
+        return torch.randn(*shape, device='cpu')
+
+    def prior_logp(self, z):
+        dim = z.view(z.shape[0], -1).shape[1]
+        return -0.5 * (z.view(z.shape[0], -1) ** 2).sum(dim=1) - 0.5 * dim * np.log(2 * np.pi)

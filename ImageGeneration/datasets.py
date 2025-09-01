@@ -153,8 +153,84 @@ def get_dataset(config, uniform_dequantization=False, evaluation=False):
     train_split_name = eval_split_name = 'train'
 
   else:
-    raise NotImplementedError(
-      f'Dataset {config.data.dataset} not yet supported.')
+    # Add a simple TF pipeline for reading raw images from a directory
+    if config.data.dataset == 'AFHQ-CAT-TF':
+      # Expect images under config.data.root_path (e.g., /data/.../afhq_dataset/cat)
+      image_dir = config.data.root_path
+
+      def resize_op(img):
+        img = tf.image.convert_image_dtype(img, tf.float32)
+        return tf.image.resize(img, [config.data.image_size, config.data.image_size], antialias=True)
+
+      def preprocess_fn(d):
+        img = d
+        if config.data.random_flip and not evaluation:
+          img = tf.image.random_flip_left_right(img)
+        if uniform_dequantization:
+          img = (tf.random.uniform(img.shape, dtype=tf.float32) + img * 255.) / 256.
+        return dict(image=img, label=None)
+
+      def build_from_dir(dir_path, batch_size, num_epochs):
+        # 先用glob收集所有文件，避免list_files对空pattern报错
+        all_files = []
+        for ext in ['jpg', 'jpeg', 'png', 'JPG', 'JPEG', 'PNG']:
+          all_files.extend(tf.io.gfile.glob(f"{dir_path}/*.{ext}"))
+        if len(all_files) == 0:
+          raise ValueError(f"No image files found under {dir_path} (jpg/jpeg/png)")
+        files = tf.data.Dataset.from_tensor_slices(sorted(all_files))
+        ds = files.map(lambda fp: tf.io.read_file(fp), num_parallel_calls=tf.data.experimental.AUTOTUNE)
+        ds = ds.map(lambda b: tf.image.decode_image(b, channels=3, expand_animations=False), num_parallel_calls=tf.data.experimental.AUTOTUNE)
+        ds = ds.map(lambda img: resize_op(img), num_parallel_calls=tf.data.experimental.AUTOTUNE)
+        ds = ds.repeat(count=num_epochs)
+        ds = ds.shuffle(10000)
+        ds = ds.map(preprocess_fn, num_parallel_calls=tf.data.experimental.AUTOTUNE)
+        ds = ds.batch(batch_size, drop_remainder=True)
+        return ds.prefetch(tf.data.experimental.AUTOTUNE)
+
+      train_ds = build_from_dir(image_dir, config.training.batch_size, None)
+      eval_ds = build_from_dir(image_dir, config.eval.batch_size, 1)
+      return train_ds, eval_ds, None
+    elif config.data.dataset == 'AFHQ-CAT-LATENT-TF':
+      # Expect latent npy files under config.data.root_path (e.g., /data/.../afhq_latents/latents)
+      latent_dir = config.data.root_path
+
+      def load_npy_to_image(fp):
+        import numpy as np
+        path = fp.decode('utf-8')
+        arr = np.load(path)  # shapes like (1,4,64,64) or (4,64,64)
+        if arr.ndim == 4 and arr.shape[0] == 1:
+          arr = arr[0]
+        # (4, H, W) -> (H, W, 4)
+        if arr.shape[0] == 4:
+          arr = np.transpose(arr, (1, 2, 0))
+        arr = arr.astype('float32')
+        return arr
+
+      def preprocess_latent(fp):
+        img = tf.numpy_function(load_npy_to_image, [fp], tf.float32)
+        img.set_shape([None, None, config.data.num_channels])
+        # 统一到指定分辨率（通常已是64x64，这里冗余保障）
+        img = tf.image.resize(img, [config.data.image_size, config.data.image_size], antialias=True)
+        return dict(image=img, label=None)
+
+      all_files = tf.io.gfile.glob(latent_dir + '/*.npy')
+      if len(all_files) == 0:
+        raise ValueError(f"No latent npy files found under {latent_dir}")
+      files = tf.data.Dataset.from_tensor_slices(sorted(all_files))
+
+      def build_latent_ds(file_ds, batch_size, num_epochs):
+        ds = file_ds.repeat(count=num_epochs)
+        ds = ds.shuffle(10000)
+        ds = ds.map(preprocess_latent, num_parallel_calls=tf.data.experimental.AUTOTUNE)
+        ds = ds.batch(batch_size, drop_remainder=True)
+        return ds.prefetch(tf.data.experimental.AUTOTUNE)
+
+      train_ds = build_latent_ds(files, config.training.batch_size, None)
+      eval_ds = build_latent_ds(files, config.eval.batch_size, 1)
+      return train_ds, eval_ds, None
+    else:
+      raise NotImplementedError(
+        f'Dataset {config.data.dataset} not yet supported.')
 
   # Customize preprocess functions for each dataset.
   if config.data.dataset in ['FFHQ', 'CelebAHQ']:
@@ -208,6 +284,15 @@ def get_dataset(config, uniform_dequantization=False, evaluation=False):
 def get_pytorch_dataset(config):
     import pytorch_datasets as tds
     import torchvision.transforms as tr
+    
+    # 检查是否为隐空间数据集
+    if 'Latent' in config.data.dataset:
+        try:
+            import latent_datasets as lds
+            return lds.get_latent_dataset(config)
+        except ImportError:
+            print("Warning: latent_datasets not found, falling back to pytorch_datasets")
+    
     if config.data.dataset == 'CelebA-HQ-Pytorch':
         transform = tr.Resize(256)
         return tds.celeba_hq_dataset(config.training.data_dir, config.training.batch_size, transform), tds.celeba_hq_dataset(config.training.data_dir, config.training.batch_size, transform)

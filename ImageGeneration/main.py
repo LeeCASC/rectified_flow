@@ -18,6 +18,7 @@
 import run_lib
 import run_lib_reflow
 import run_lib_pytorch
+import run_lib_pytorch_latent
 from absl import app
 from absl import flags
 from ml_collections.config_flags import config_flags
@@ -50,16 +51,25 @@ def main(argv):
     logger.addHandler(handler)
     logger.setLevel('INFO')
     # Run the training pipeline
-    if 'pytorch' in FLAGS.config.data.dataset.lower():
-        run_lib_pytorch.train(FLAGS.config, FLAGS.workdir)
+    dataset_name = FLAGS.config.data.dataset.lower()
+    # 优先判断 latent 的具体管线
+    if 'latent' in dataset_name and 'tf' not in dataset_name:
+      # 例如 'afhq-cat-latent' 走 PyTorch latent 管线
+      run_lib_pytorch_latent.train(FLAGS.config, FLAGS.workdir)
+    elif 'pytorch' in dataset_name:
+      run_lib_pytorch.train(FLAGS.config, FLAGS.workdir)
     else:
-        run_lib.train(FLAGS.config, FLAGS.workdir)
+      # 其余（包含 TF 原图与 TF latent，如 'afhq-cat-tf' 或 'afhq-cat-latent-tf'）走 TF 管线
+      run_lib.train(FLAGS.config, FLAGS.workdir)
   elif FLAGS.mode == "eval":
     # Run the evaluation pipeline
-    if 'pytorch' in FLAGS.config.data.dataset.lower():
-        run_lib_pytorch.evaluate(FLAGS.config, FLAGS.workdir, FLAGS.eval_folder)
+    dataset_name = FLAGS.config.data.dataset.lower()
+    if 'latent' in dataset_name and 'tf' not in dataset_name:
+      run_lib_pytorch_latent.evaluate(FLAGS.config, FLAGS.workdir, FLAGS.eval_folder)
+    elif 'pytorch' in dataset_name:
+      run_lib_pytorch.evaluate(FLAGS.config, FLAGS.workdir, FLAGS.eval_folder)
     else:
-        run_lib.evaluate(FLAGS.config, FLAGS.workdir, FLAGS.eval_folder)
+      run_lib.evaluate(FLAGS.config, FLAGS.workdir, FLAGS.eval_folder)
   elif  FLAGS.mode == "reflow":
     run_lib_reflow.finetune_reflow(FLAGS.config, FLAGS.workdir)
   else:

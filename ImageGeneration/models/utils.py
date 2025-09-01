@@ -97,7 +97,9 @@ def create_model(config):
       num_params += p.numel()
   print('Number of Parameters in the Score Model:', num_params)
 
-  score_model = torch.nn.DataParallel(score_model)
+  # 仅在多卡时启用 DataParallel，避免单卡环境下触发 NCCL 广播相关问题
+  if torch.cuda.is_available() and torch.cuda.device_count() > 1:
+    score_model = torch.nn.DataParallel(score_model)
   return score_model
 
 
